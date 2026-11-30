@@ -6,6 +6,8 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.8.6] - 2026-11-30
+
 ### Fixed
 
 - `idx stockbit login` and MCP `idx_stockbit_login` take sessions from
@@ -17,7 +19,7 @@ All notable changes to this project are documented here. The format follows
   terminal, takes a request copied as cURL, a `Cookie` header or the refresh
   cookie's value, and keeps only the tokens; a terminal reads a pasted cURL
   command up to its last continued line. The page's bookmark cannot read
-  HttpOnly cookies, so on such an account it says to paste instead (#148).
+  HttpOnly cookies, so on such an account it says to paste instead (#149).
 
 ## [0.8.5] - 2026-11-27
 
