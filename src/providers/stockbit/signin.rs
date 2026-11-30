@@ -4,8 +4,9 @@
 //! with one authorised request, and put the previous session back when
 //! Stockbit refuses them. The value is never logged, echoed or put in an
 //! error message, and idx never sees the account's password: the user signs
-//! in on stockbit.com, and only the `credentialStorage` cookie that sign-in
-//! leaves behind (or a bare refresh token) reaches idx.
+//! in on stockbit.com, and only the session cookies that sign-in leaves
+//! behind (`sb_social_refresh_token` with its access token, or the older
+//! `credentialStorage`, or a bare refresh token) reach idx.
 
 use crate::error::IdxError;
 
@@ -32,7 +33,7 @@ pub enum SessionCheck {
 /// Why a pasted session was not taken.
 #[derive(Debug)]
 pub enum AcceptError {
-    /// Not a `credentialStorage` cookie or a refresh token.
+    /// Holds no refresh token idx can read.
     NotASession,
     /// Stockbit refused it; the previous session is back in place.
     Refused(String),
@@ -44,7 +45,7 @@ impl From<AcceptError> for IdxError {
     fn from(e: AcceptError) -> Self {
         match e {
             AcceptError::NotASession => IdxError::Usage(
-                "not a Stockbit session: paste the value of stockbit.com's credentialStorage cookie, or a refresh token"
+                "not a Stockbit session: paste the sb_social_refresh_token cookie (or a Cookie header or cURL command holding it), or an older account's credentialStorage cookie"
                     .into(),
             ),
             AcceptError::Refused(why) => IdxError::provider(
@@ -144,8 +145,8 @@ impl Stockbit {
             && self.verify().await.is_ok()
     }
 
-    /// Checks a session the user sent (stockbit.com's `credentialStorage`
-    /// cookie, URL-encoded or not, or a bare refresh token) and stores it.
+    /// Checks a session the user sent (any form
+    /// [`session_from_credential_blob`] reads) and stores it.
     /// When Stockbit refuses it, or it cannot be checked, the previous
     /// session file is put back (or removed when there was none).
     pub async fn accept_session(&self, raw: &str) -> std::result::Result<Accepted, AcceptError> {
@@ -262,6 +263,27 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_cookie_only_paste_is_stored_and_checked() {
+        let (sb, be, _d) = provider(
+            FixtureBackend::new().route("market-time/session", 200, SESSION),
+            CacheMode::Normal,
+        );
+        let paste = format!(
+            "curl 'https://exodus.api.stockbit.com/auth/v1/session' \\\n  -b '_ga=1; sb_social_access_token={FRESH}; sb_social_refresh_token=eyJ0.eyJleHAiOjF9.cookie; WZRK_G=x'"
+        );
+        let got = sb.accept_session(&paste).await.unwrap();
+        assert!(!got.unchanged && got.warning.is_none());
+        assert!(got.status.logged_in);
+        let s = sb.store().load();
+        assert_eq!(
+            (s.access.as_str(), s.refresh.as_str()),
+            (FRESH, "eyJ0.eyJleHAiOjF9.cookie")
+        );
+        assert_eq!(be.calls_matching("market-time/session"), 1);
+        assert_eq!(be.calls_matching("login/refresh"), 0);
+    }
+
+    #[tokio::test]
     async fn a_refused_paste_puts_the_previous_session_back() {
         let (sb, be, dir) = provider(
             FixtureBackend::new()
@@ -311,7 +333,15 @@ mod tests {
     #[tokio::test]
     async fn garbage_and_offline_store_nothing() {
         let (sb, be, dir) = provider(FixtureBackend::new(), CacheMode::Normal);
-        for junk in ["", "hello", "%7B%22state%22%3A%7B%7D%7D", "eyJ0.only-two"] {
+        for junk in [
+            "",
+            "hello",
+            "%7B%22state%22%3A%7B%7D%7D",
+            "eyJ0.only-two",
+            // credentialStorage under the cookie-only sign-in: the user only.
+            "{%22state%22:{%22user%22:{%22id%22:1}}%2C%22version%22:0}",
+            "sb_social_access_token=eyJ0.eyJleHAiOjF9.a",
+        ] {
             let e = sb.accept_session(junk).await.unwrap_err();
             assert!(matches!(e, AcceptError::NotASession), "{junk}");
             assert_eq!(IdxError::from(e).exit_code(), 2);

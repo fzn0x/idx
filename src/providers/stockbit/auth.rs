@@ -650,11 +650,58 @@ fn find_slot_token(v: &serde_json::Value, slot: &str) -> Option<String> {
     }
 }
 
-/// Pulls both tokens out of the website's `credentialStorage` cookie value
-/// (URL-encoded JSON `{state:{access,refresh,...}}`), accepting the bare-JWT
-/// and `{token}` shapes. Used by the login capture's already-signed-in path
-/// and by `login --manual`.
+/// The HttpOnly cookies (on `.api.stockbit.com`) that hold the session once
+/// Stockbit's web app runs its cookie-only sign-in for an account, rolled out
+/// account by account from November 2026. `credentialStorage` then keeps only
+/// the user. They are the same two JWTs as before: both still work as Bearer
+/// tokens on exodus and on `POST /login/refresh`.
+pub const ACCESS_COOKIE: &str = "sb_social_access_token";
+pub const REFRESH_COOKIE: &str = "sb_social_refresh_token";
+
+/// The JWT named `name` anywhere in `text`: `name=<jwt>` as in a `Cookie`
+/// header or a copied cURL command, or `"name", "<jwt>"` and `"name":
+/// "<jwt>"` as other exports write it. The name must stand alone (not part of
+/// a longer name), and at most a few separator characters may sit between it
+/// and the token.
+fn named_token(text: &str, name: &str) -> Option<String> {
+    let name_char = |c: char| c.is_ascii_alphanumeric() || c == '_' || c == '-';
+    let token_char = |c: char| c.is_ascii_alphanumeric() || c == '_' || c == '-' || c == '.';
+    let mut from = 0;
+    while let Some(i) = text[from..].find(name).map(|i| from + i) {
+        from = i + name.len();
+        if text[..i].chars().next_back().is_some_and(name_char) {
+            continue;
+        }
+        let after = &text[from..];
+        let gap = after
+            .find(|c: char| !matches!(c, '=' | '"' | '\'' | ',' | ':' | ' ' | '\t'))
+            .unwrap_or(after.len());
+        if gap == 0 || gap > 6 {
+            continue;
+        }
+        let value = &after[gap..];
+        let end = value.find(|c: char| !token_char(c)).unwrap_or(value.len());
+        if looks_like_jwt(&value[..end]) {
+            return Some(value[..end].to_string());
+        }
+    }
+    None
+}
+
+/// Pulls the session's tokens out of what a sign-in leaves, in every form
+/// idx takes: the [`REFRESH_COOKIE`] (with the [`ACCESS_COOKIE`] when it is
+/// there) named in a `Cookie` header, a copied cURL command or `name=value`;
+/// the older `credentialStorage` cookie value (URL-encoded JSON
+/// `{state:{access,refresh,...}}`, bare-JWT and `{token}` shapes); or a bare
+/// refresh JWT. Used by the browser sign-in, the local page and `login
+/// --manual`.
 pub fn session_from_credential_blob(raw: &str) -> Option<Session> {
+    if let Some(refresh) = named_token(raw, REFRESH_COOKIE) {
+        return Some(Session {
+            access: named_token(raw, ACCESS_COOKIE).unwrap_or_default(),
+            refresh,
+        });
+    }
     let decoded = percent_decode(raw.trim());
     for candidate in [decoded.as_str(), raw.trim()] {
         if let Ok(v) = serde_json::from_str::<serde_json::Value>(candidate) {
@@ -760,6 +807,52 @@ mod tests {
         let s = session_from_credential_blob("eyJ0.eyJleHAiOjF9.sig").unwrap();
         assert_eq!(s.access, "");
         assert!(looks_like_jwt(&s.refresh));
+    }
+
+    const A: &str = "eyJ0.eyJhIjoxfQ.access-sig";
+    const R: &str = "eyJ0.eyJyIjoxfQ.refresh-sig";
+
+    #[test]
+    fn reads_the_cookie_only_pair_in_every_paste() {
+        let pastes = [
+            // A Cookie header, as the Network panel shows it.
+            format!("_ga=GA1.1.1; {ACCESS_COOKIE}={A}; {REFRESH_COOKIE}={R}; WZRK_G=abc"),
+            // Chrome's Copy as cURL (bash).
+            format!(
+                "curl 'https://exodus.api.stockbit.com/auth/v1/session' \\\n  -H 'accept: application/json' \\\n  -b '{ACCESS_COOKIE}={A}; {REFRESH_COOKIE}={R}' \\\n  -H 'origin: https://stockbit.com'\n"
+            ),
+            // Chrome's Copy as cURL (cmd), which escapes with ^.
+            format!("curl ^\"https://exodus.api.stockbit.com/x^\" -b ^\"{REFRESH_COOKIE}={R}^; {ACCESS_COOKIE}={A}^\""),
+            // Copy as PowerShell, and a JSON object keyed by cookie name.
+            format!("$s.Cookies.Add((New-Object System.Net.Cookie(\"{ACCESS_COOKIE}\", \"{A}\", \"/\", \".api.stockbit.com\")))\n$s.Cookies.Add((New-Object System.Net.Cookie(\"{REFRESH_COOKIE}\", \"{R}\", \"/\", \".api.stockbit.com\")))"),
+            format!(r#"{{"{ACCESS_COOKIE}": "{A}", "{REFRESH_COOKIE}": "{R}"}}"#),
+        ];
+        for p in &pastes {
+            let s = session_from_credential_blob(p).unwrap_or_else(|| panic!("{p}"));
+            assert_eq!((s.access.as_str(), s.refresh.as_str()), (A, R), "{p}");
+        }
+        // The refresh cookie alone: idx refreshes it into a pair.
+        let s = session_from_credential_blob(&format!("{REFRESH_COOKIE}={R}")).unwrap();
+        assert_eq!((s.access.as_str(), s.refresh.as_str()), ("", R));
+    }
+
+    #[test]
+    fn a_cookie_only_paste_needs_the_refresh_cookie_by_its_own_name() {
+        for junk in [
+            // The access cookie alone cannot be renewed: not a session.
+            format!("{ACCESS_COOKIE}={A}"),
+            // A longer name, a value that is no JWT, a name far from its value.
+            format!("x{REFRESH_COOKIE}={R}"),
+            format!("{REFRESH_COOKIE}_old={R}"),
+            format!("{REFRESH_COOKIE}=deleted; other={R}x; y=1"),
+            format!("{REFRESH_COOKIE}          {R}"),
+            // credentialStorage once the cookie-only sign-in runs: the user only.
+            "{%22state%22:{%22user%22:{%22id%22:1%2C%22username%22:%22u%22}}%2C%22version%22:0}"
+                .into(),
+        ] {
+            let got = session_from_credential_blob(&junk).filter(|s| !s.refresh.is_empty());
+            assert!(got.is_none(), "{junk}");
+        }
     }
 
     #[test]
