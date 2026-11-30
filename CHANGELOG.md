@@ -6,6 +6,19 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Fixed
+
+- `idx stockbit login` and MCP `idx_stockbit_login` take sessions from
+  Stockbit's cookie-only sign-in, which moves the two tokens out of the
+  `credentialStorage` cookie into the HttpOnly cookies `sb_social_access_token`
+  and `sb_social_refresh_token` on `.api.stockbit.com` (rolled out account by
+  account from November 2026). The browser sign-in reads them over DevTools and
+  deletes them from its profile afterwards. A paste, on the local page or in a
+  terminal, takes a request copied as cURL, a `Cookie` header or the refresh
+  cookie's value, and keeps only the tokens; a terminal reads a pasted cURL
+  command up to its last continued line. The page's bookmark cannot read
+  HttpOnly cookies, so on such an account it says to paste instead (#148).
+
 ## [0.8.5] - 2026-11-27
 
 ### Added

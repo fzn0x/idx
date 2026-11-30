@@ -444,7 +444,9 @@ Chrome, Edge or Brave on stockbit.com with a profile only idx uses, and you
 sign in there. `idx stockbit login --page` serves a sign-in page on 127.0.0.1
 instead, for the browser you already use, Firefox included. Sign in at
 stockbit.com in a private window, then hand the session to idx with the
-page's **Send to idx** bookmark or by pasting the `credentialStorage` cookie.
+page's **Send to idx** bookmark or by pasting the session (a request copied
+as cURL from DevTools; accounts on Stockbit's cookie-only sign-in keep it in
+HttpOnly cookies that the bookmark cannot read).
 Use `--page` for Google sign-in, which refuses a browser idx drives. idx
 picks the page by itself over SSH, without a display, or when it finds no
 Chrome, Edge or Brave; `--port` pins its port for an SSH forward. Either way
