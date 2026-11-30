@@ -31,7 +31,7 @@ use super::{emit, Context};
 pub enum StockbitCmd {
     /// Sign in to Stockbit and store the session: in a browser idx opens, through a local page for your own browser, or by pasting the session cookie.
     #[command(
-        after_help = "Examples:\n  idx stockbit login                       # opens Chrome/Edge/Brave on Stockbit's sign-in page\n  idx stockbit login --page                # a page on 127.0.0.1 for your own browser\n  idx stockbit login --page --port 7878    # over SSH, then: ssh -N -L 7878:127.0.0.1:7878 you@host\n  pbpaste | ssh you@host idx stockbit login   # or pipe the credentialStorage cookie\n  idx stockbit login --manual              # paste it into this terminal\n\nWithout --page, idx uses the page anyway over SSH, without a display, or without a Chromium-family\nbrowser. On the page, sign in to Stockbit in a private window, then send the session with the\npage's bookmark or paste the cookie; close that window afterwards without signing out. Google\nsign-in refuses browsers idx drives: use --page.\n\nidx never asks for your Stockbit password: you sign in on stockbit.com and idx takes only the\nsession (the credentialStorage cookie), checks it with one request and stores it (0600); a\nsession Stockbit refuses leaves the previous one in place. When the stored session still works\nand idx can renew it, login says so and stops (--force signs in anyway). Stockbit rotates the\nrefresh token on every refresh, so never share one session with another tool or browser (they\nwould log each other out)."
+        after_help = "Examples:\n  idx stockbit login                       # opens Chrome/Edge/Brave on Stockbit's sign-in page\n  idx stockbit login --page                # a page on 127.0.0.1 for your own browser\n  idx stockbit login --page --port 7878    # over SSH, then: ssh -N -L 7878:127.0.0.1:7878 you@host\n  pbpaste | ssh you@host idx stockbit login   # or pipe the session\n  idx stockbit login --manual              # paste it into this terminal\n\nWithout --page, idx uses the page anyway over SSH, without a display, or without a Chromium-family\nbrowser. On the page, sign in to Stockbit in a private window, then send the session with the\npage's bookmark or paste it; close that window afterwards without signing out. Google\nsign-in refuses browsers idx drives: use --page.\n\nWhat to paste: a request to exodus.api.stockbit.com copied as cURL (DevTools > Network), a Cookie\nheader, or the value of the sb_social_refresh_token cookie. Stockbit keeps the session in these\nHttpOnly cookies once its cookie-only sign-in is on for an account; the page's bookmark cannot read\nthem. An account that still keeps its tokens in the credentialStorage cookie can paste that.\nidx keeps only the tokens.\n\nidx never asks for your Stockbit password: you sign in on stockbit.com and idx takes only the\nsession, checks it with one request and stores it (0600); a\nsession Stockbit refuses leaves the previous one in place. When the stored session still works\nand idx can renew it, login says so and stops (--force signs in anyway). Stockbit rotates the\nrefresh token on every refresh, so never share one session with another tool or browser (they\nwould log each other out)."
     )]
     Login {
         /// Paste the session cookie into this terminal (also what happens when stdin is a pipe).
@@ -411,29 +411,50 @@ fn open_in_browser(url: &str) {
         .spawn();
 }
 
-const PASTE_HELP: &str = "Paste stockbit.com's credentialStorage cookie and press Enter.
+const PASTE_HELP: &str = "Paste your Stockbit session and press Enter.
   1. Sign in at https://stockbit.com (a private window keeps your everyday browser's session apart).
-  2. DevTools (F12) > Application > Cookies > https://stockbit.com
-  3. Copy the value of credentialStorage.
-idx checks it with Stockbit before storing it, and never asks for your password.";
+  2. DevTools (F12) > Network, reload the page.
+  3. Right-click a request to exodus.api.stockbit.com > Copy > Copy as cURL, and paste it here.
+     The value of its sb_social_refresh_token cookie alone works too, and so does the
+     credentialStorage cookie of an account that still keeps its tokens there.
+idx keeps only the tokens, checks them with Stockbit before storing them, and never asks for your
+password.";
 
-/// The session the user pastes: one line from a terminal, else all of stdin.
+/// The session the user pastes: from a terminal one line (and the next ones
+/// while a line ends in a shell's line continuation, as a copied cURL command
+/// does), else all of stdin.
 fn read_paste(stdin_is_tty: bool) -> Result<String> {
     use std::io::Read;
     let mut raw = String::new();
     if stdin_is_tty {
         output::print_stderr(PASTE_HELP);
-        std::io::stdin().read_line(&mut raw)
+        read_continued(&mut std::io::stdin().lock(), &mut raw)
     } else {
         std::io::stdin().read_to_string(&mut raw)
     }
     .map_err(|e| IdxError::Usage(format!("could not read the session from stdin: {e}")))?;
     if raw.trim().is_empty() {
         return Err(IdxError::Usage(
-            "nothing on stdin: run `idx stockbit login` in a terminal, pipe the credentialStorage cookie (pbpaste | ssh host idx stockbit login), or use --page".into(),
+            "nothing on stdin: run `idx stockbit login` in a terminal, pipe the session (pbpaste | ssh host idx stockbit login), or use --page".into(),
         ));
     }
     Ok(raw)
+}
+
+/// Reads a line into `out`, and the next ones while a line ends in a line
+/// continuation: `\` (Copy as cURL for bash), `^` (for cmd) or a backtick
+/// (PowerShell).
+fn read_continued(r: &mut impl std::io::BufRead, out: &mut String) -> std::io::Result<usize> {
+    let mut total = 0;
+    loop {
+        let start = out.len();
+        let n = r.read_line(out)?;
+        total += n;
+        let line = out[start..].trim_end();
+        if n == 0 || !(line.ends_with('\\') || line.ends_with('^') || line.ends_with('`')) {
+            return Ok(total);
+        }
+    }
 }
 
 /// What to print once a session is taken.
@@ -570,6 +591,28 @@ async fn login_cmd(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_terminal_paste_runs_on_over_line_continuations() {
+        let read = |input: &str| {
+            let mut out = String::new();
+            read_continued(&mut std::io::Cursor::new(input), &mut out).unwrap();
+            out
+        };
+        // One line: a cookie value, then whatever the user types next is not read.
+        assert_eq!(
+            read("sb_social_refresh_token=x\nnext\n"),
+            "sb_social_refresh_token=x\n"
+        );
+        // Copy as cURL (bash), then (cmd): every continued line, up to the last.
+        let bash =
+            "curl 'https://exodus.api.stockbit.com/x' \\\n  -H 'a: b' \\\n  -b 'k=v'\nafter\n";
+        assert_eq!(read(bash), bash.trim_end_matches("after\n"));
+        let cmd = "curl ^\"https://x^\" ^\r\n  -b ^\"k=v^\"\r\nafter\r\n";
+        assert_eq!(read(cmd), cmd.trim_end_matches("after\r\n"));
+        // A continuation at the end of input stops there.
+        assert_eq!(read("curl x \\\n"), "curl x \\\n");
+    }
 
     #[test]
     fn the_sign_in_method_follows_the_flags_and_the_machine() {

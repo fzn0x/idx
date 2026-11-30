@@ -5,17 +5,21 @@
 //!
 //! The user signs in on stockbit.com, ideally in a private window so the
 //! everyday browser keeps a session of its own. The page then takes the
-//! `credentialStorage` cookie two ways, neither of which involves the
-//! password: a bookmarklet the user drags to the bookmarks bar and clicks on
-//! the stockbit.com tab (it reads the cookie there and opens this page with
-//! the value in the URL *fragment*, which browsers never send to a server or
-//! in a referrer), or a paste into a box (DevTools, or the clipboard). The
-//! page's script POSTs the value as `text/plain` to its own secret path, and
-//! the server hands it to the accept step (`signin.rs`).
+//! session two ways, neither of which involves the password: a bookmarklet
+//! the user drags to the bookmarks bar and clicks on the stockbit.com tab (it
+//! reads the `credentialStorage` cookie there and opens this page with the
+//! value in the URL *fragment*, which browsers never send to a server or in a
+//! referrer), or a paste into a box (DevTools, or the clipboard). Accounts on
+//! Stockbit's cookie-only sign-in keep the tokens in HttpOnly cookies that no
+//! page script can read, so for them the bookmarklet says to paste instead:
+//! a request copied as cURL from DevTools, a `Cookie` header, or the
+//! `sb_social_refresh_token` value. The page's script POSTs the value as
+//! `text/plain` to its own secret path, and the server hands it to the accept
+//! step (`signin.rs`), which keeps only the tokens.
 //!
 //! Safeguards: bound to 127.0.0.1 only; a random 128-bit secret in the path
 //! (anything else is 404); the `Host` must be a loopback name (DNS
-//! rebinding) and a POST's `Origin` a loopback http origin; at most 16 KiB
+//! rebinding) and a POST's `Origin` a loopback http origin; at most 32 KiB
 //! per POST; `no-store`, `no-referrer`, `nosniff`, no framing and a CSP that
 //! allows nothing outside the page; pastes are checked one at a time and
 //! none after one is accepted; the server stops after the first acceptance
@@ -44,8 +48,9 @@ use super::{Stockbit, NAME};
 
 /// The port the page tries first; a free one when it is taken.
 pub const DEFAULT_PORT: u16 = 7878;
-/// The largest POST accepted (the cookie is a few KiB).
-const MAX_BODY: usize = 16 * 1024;
+/// The largest POST accepted (a cookie, or a request copied as cURL with
+/// all its headers, is a few KiB).
+const MAX_BODY: usize = 32 * 1024;
 
 const CSP: &str = "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; img-src data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
 
@@ -489,7 +494,9 @@ pub fn describe(e: &AcceptError) -> String {
 /// The page. No external resources; the bookmarklet is built by the script
 /// from this page's own address, so it is right behind a forward to another
 /// local port too. It reads `credentialStorage` only on a stockbit.com tab
-/// and passes it in the URL fragment.
+/// and passes it in the URL fragment when it holds the tokens; when the
+/// account is signed in but the tokens are in HttpOnly cookies, it says to
+/// paste instead.
 const PAGE: &str = r##"<!doctype html>
 <html lang="en">
 <head>
@@ -543,9 +550,10 @@ footer{margin-top:20px;padding-top:14px;border-top:1px solid var(--line);color:v
 <p class="muted">The bookmark only runs on stockbit.com. It opens this page with the session in the address fragment, which never leaves your browser except to this page on your own machine. A bookmark from an earlier run will not work: drag it again.</p>
 </li>
 <li>
-<h2>Or paste the cookie</h2>
-<p class="muted">In the private window: DevTools (F12) &gt; Application &gt; Cookies &gt; https://stockbit.com, then copy the value of <code>credentialStorage</code>.</p>
-<textarea id="paste" placeholder="credentialStorage value" spellcheck="false" autocomplete="off"></textarea>
+<h2>Or paste the session</h2>
+<p>Needed when the bookmark says Stockbit keeps the session in cookies it cannot read. In the private window: DevTools (F12) &gt; Network, reload the page, right-click a request to <code>exodus.api.stockbit.com</code> &gt; Copy &gt; Copy as cURL, and paste it here.</p>
+<p class="muted">idx keeps only the two tokens in it, <code>sb_social_access_token</code> and <code>sb_social_refresh_token</code>. The value of <code>sb_social_refresh_token</code> alone works too, and so does the <code>credentialStorage</code> cookie of an account that still keeps its tokens there.</p>
+<textarea id="paste" placeholder="Copy as cURL, a Cookie header, or sb_social_refresh_token" spellcheck="false" autocomplete="off"></textarea>
 <div class="row"><button id="connect" class="btn" type="button">Connect</button><button id="clip" class="btn ghost" type="button">Paste from clipboard</button></div>
 </li>
 </ol>
@@ -565,8 +573,9 @@ footer{margin-top:20px;padding-top:14px;border-top:1px solid var(--line);color:v
   var status = document.getElementById("status");
   function show(text, kind) { status.textContent = text; status.className = kind || ""; }
   var code = "(()=>{const h=location.hostname;if(h!=='stockbit.com'&&!h.endsWith('.stockbit.com')){alert('Click this bookmark on a stockbit.com tab.');return}" +
-    "const c=document.cookie.split(';').map(s=>s.trim()).find(s=>s.indexOf('credentialStorage=')===0);" +
-    "if(!c){alert('No Stockbit session in this tab: sign in first.');return}" +
+    "const k=document.cookie.split(';').map(s=>s.trim());const c=k.find(s=>s.indexOf('credentialStorage=')===0);" +
+    "if(!c||c.indexOf('eyJ')<0){alert(k.indexOf('sb_is_social_logged_in=y')<0?'No Stockbit session in this tab: sign in first.':" +
+    "'Stockbit keeps the session for this account in cookies a bookmark cannot read. Paste it on the idx page instead: DevTools (F12) > Network, reload, right-click a request to exodus.api.stockbit.com > Copy > Copy as cURL.');return}" +
     "window.open(" + JSON.stringify(here) + "+String.fromCharCode(35)+'t='+encodeURIComponent(c.slice(18)))})()";
   var mark = document.getElementById("send");
   mark.setAttribute("href", "javascript:" + code);
@@ -590,7 +599,7 @@ footer{margin-top:20px;padding-top:14px;border-top:1px solid var(--line);color:v
   }
   function send(value) {
     value = (value || "").trim();
-    if (!value) { show("Paste the cookie value first.", "err"); return; }
+    if (!value) { show("Paste the session first.", "err"); return; }
     if (busy || done) return;
     busy = true;
     show("Checking the session with Stockbit...", "wait");
@@ -823,7 +832,7 @@ mod tests {
         };
         let res = app
             .clone()
-            .oneshot(post(&"x".repeat(17 * 1024)))
+            .oneshot(post(&"x".repeat(MAX_BODY + 1)))
             .await
             .unwrap();
         assert_eq!(res.status(), StatusCode::PAYLOAD_TOO_LARGE);

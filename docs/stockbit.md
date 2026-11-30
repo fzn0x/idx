@@ -25,9 +25,18 @@ idx stockbit login
 ```
 
 idx never asks for your Stockbit password. You sign in on stockbit.com itself,
-and idx takes only what that sign-in leaves behind: the `credentialStorage`
-cookie, which holds the session's two tokens. Whichever way it arrives, idx
-first stores it (`0600`), then checks it with one request to Stockbit; when
+and idx takes only what that sign-in leaves behind: the session's two tokens.
+Stockbit keeps them in one of two places, account by account:
+
+- `sb_social_access_token` and `sb_social_refresh_token`, HttpOnly cookies on
+  `.api.stockbit.com`, for accounts on Stockbit's cookie-only sign-in (rolled
+  out from November 2026; `localStorage.sb_auth_flags` then says
+  `cookie-only`). Page scripts, a bookmark included, cannot read them.
+  `credentialStorage` then holds only the user.
+- The `credentialStorage` cookie on stockbit.com, for accounts not moved yet.
+
+Both hold the same JWTs, used the same way afterwards. Whichever way the
+session arrives, idx first stores it (`0600`), then checks it with one request to Stockbit; when
 Stockbit refuses it, the previous session is put back (or none, if there was
 none) and nothing changes. When the session already stored still works and
 idx can renew it, `login` says so and stops; `--force` signs in anyway.
@@ -39,8 +48,10 @@ chooses one) on Stockbit's sign-in page, with a profile only idx uses
 sign in there, with whatever Stockbit asks (password, OTP, captcha). idx reads
 nothing but cookies over the Chrome DevTools Protocol: it intercepts no request,
 so the password never passes through idx. Once Stockbit accepts the session,
-idx closes Stockbit's tab, deletes the cookie from its profile (so a later run
-cannot pick up a pair idx has since rotated) and closes the browser. The
+idx closes Stockbit's tab, deletes the session cookies it took from its profile
+(so a later run cannot pick up a pair idx has since rotated) and closes the
+browser. DevTools reads HttpOnly cookies too, so this works for both kinds of
+account. The
 profile keeps Stockbit's other cookies, so the next sign-in may skip a step.
 Google sign-in refuses browsers driven this way ("This browser or app may not
 be secure"); use the local page instead.
@@ -66,11 +77,14 @@ page:
    stockbit.com tab. It runs only on stockbit.com, reads `credentialStorage`
    there and opens the page with the value in the address fragment, which the
    browser never sends to any server. A bookmark from an earlier run carries an
-   old secret: drag it again.
-3. Or paste the cookie into the page (DevTools > Application > Cookies, or the
-   clipboard button).
+   old secret: drag it again. On an account with the cookie-only sign-in the
+   tokens are out of the bookmark's reach, and it says to paste instead.
+3. Or paste the session into the page (or use the clipboard button): in DevTools
+   (F12) > Network, reload, right-click a request to `exodus.api.stockbit.com`
+   > Copy > Copy as cURL. The value of the `sb_social_refresh_token` cookie
+   alone, or an older account's `credentialStorage`, works too.
 
-The page posts only that value to idx, which checks it with Stockbit and
+The page posts only that text to idx, which keeps only the tokens in it, checks them with Stockbit and
 answers on the page. Once the session is stored, the tab that sent it raises
 an alert, and every tab still open on the page (the one you started from too)
 turns to "Connected" with where to look next: the terminal where you ran
@@ -83,7 +97,7 @@ session and stops (or after `--timeout`, 300 seconds by default). Port 7878 is
 the default; when it is taken idx picks a free one, `--port` pins it and
 `--port 0` takes any.
 
-**By pasting the cookie**, from any browser:
+**By pasting the session**, from any browser:
 
 ```sh
 idx stockbit login --manual                  # paste it into this terminal
@@ -91,10 +105,15 @@ pbpaste | ssh you@host idx stockbit login    # or pipe it; a pipe on stdin means
 ```
 
 Sign in at stockbit.com (a private window keeps your everyday browser's session
-apart, see **One refresher per session**), open DevTools (F12) > Application >
-Cookies > `https://stockbit.com` and copy the value of `credentialStorage`. A
-bare refresh token works too. Close that window afterwards without signing out:
-signing out there may end the session idx now holds.
+apart, see **One refresher per session**), open DevTools (F12) > Network,
+reload, then right-click a request to `exodus.api.stockbit.com` > Copy > Copy as
+cURL, and paste that. A `Cookie` header or the `sb_social_refresh_token`
+cookie's value alone works too (DevTools shows it on that request's Cookies
+tab), and so does the `credentialStorage` cookie of an account that still keeps
+its tokens there, or a bare refresh token. idx keeps only the two tokens. In a
+terminal, a pasted cURL command is read up to its last continued line. Close
+that window afterwards without signing out: signing out there may end the
+session idx now holds.
 
 The session is stored locally (see **Where the session lives**) and refreshed
 for you from then on. Check it any time:

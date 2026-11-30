@@ -1,18 +1,24 @@
 //! Browser sign-in: launch a Chromium-family browser on Stockbit's own sign-in
-//! page with a profile only idx uses, and read the session cookie that
-//! signing in leaves (`credentialStorage`) over the Chrome DevTools Protocol.
-//! The human does the sign-in (password, OTP, captcha) on stockbit.com.
+//! page with a profile only idx uses, and read the session cookies that
+//! signing in leaves over the Chrome DevTools Protocol. The human does the
+//! sign-in (password, OTP, captcha) on stockbit.com.
+//!
+//! Stockbit keeps the session in one of two places, account by account: the
+//! HttpOnly `sb_social_access_token` / `sb_social_refresh_token` pair on
+//! `.api.stockbit.com` (its cookie-only sign-in, rolled out from November
+//! 2026), or the older `credentialStorage` cookie on stockbit.com. Page
+//! scripts cannot read the HttpOnly pair; DevTools can.
 //!
 //! idx only ever polls cookies (`Storage.getCookies`): it intercepts no
 //! request or response, so the password never passes through idx's process.
 //! Every sign-in path Stockbit has (password, Google or Apple, OTP, recovery,
-//! a refresh) ends in that cookie. Each new cookie value goes to the accept
+//! a refresh) ends in those cookies. Each new session goes to the accept
 //! step (`signin.rs`), which checks it with Stockbit before storing it; a
-//! value Stockbit refuses (say a profile's stale cookie from an earlier
+//! session Stockbit refuses (say a profile's stale cookie from an earlier
 //! sign-in, whose refresh token idx has since rotated) is reported once and
 //! ignored until it changes. Once a session is taken, idx closes Stockbit's
-//! tabs, deletes the cookie from its profile (so a later run cannot pick up
-//! a pair idx has rotated) and closes the browser.
+//! tabs, deletes the cookies it took from its profile (so a later run cannot
+//! pick up a pair idx has rotated) and closes the browser.
 //!
 //! The wait itself ([`wait_for_session`]) runs against the [`DevTools`] trait
 //! and is unit-tested with a fake; the Chrome side needs a real browser and
@@ -31,7 +37,7 @@ use tokio::sync::{oneshot, Mutex};
 
 use crate::error::{IdxError, Result};
 
-use super::auth::{digest, session_from_credential_blob};
+use super::auth::{digest, session_from_credential_blob, ACCESS_COOKIE, REFRESH_COOKIE};
 use super::signin::{AcceptError, Accepted};
 
 pub struct LoginOptions {
@@ -46,7 +52,8 @@ pub struct LoginOptions {
 
 /// The Stockbit web sign-in page the browser opens.
 const LOGIN_URL: &str = "https://stockbit.com/login";
-/// The cookie stockbit.com keeps the session in.
+/// The cookie stockbit.com kept the whole session in before its cookie-only
+/// sign-in (which leaves only the user there).
 const COOKIE: &str = "credentialStorage";
 
 /// One cookie as DevTools reports it.
@@ -65,9 +72,9 @@ pub trait DevTools: Send + Sync {
     async fn cookies(&self) -> Result<Vec<Cookie>>;
     /// Open tabs (page targets); an error once the browser is gone.
     async fn pages(&self) -> Result<usize>;
-    /// Closes Stockbit's tabs (its app writes the cookie back from memory),
-    /// deletes `c` from the profile and confirms it is gone.
-    async fn remove_cookie(&self, c: &Cookie) -> Result<()>;
+    /// Closes Stockbit's tabs (its app writes `credentialStorage` back from
+    /// memory), deletes `cookies` from the profile and confirms they are gone.
+    async fn remove_cookies(&self, cookies: &[Cookie]) -> Result<()>;
     /// Closes the browser.
     async fn close(&self);
 }
@@ -100,19 +107,51 @@ pub fn stockbit_domain(domain: &str) -> bool {
     d == "stockbit.com" || d.ends_with(".stockbit.com")
 }
 
-/// The session cookies worth checking: stockbit.com's `credentialStorage`
-/// holding a refresh token (a signed-out page leaves the cookie without one).
-fn candidates(cookies: Vec<Cookie>) -> Vec<Cookie> {
-    cookies
+/// A session found in the browser: what goes to the accept step, and the
+/// cookies to delete once it is taken.
+#[derive(Debug, Clone, PartialEq)]
+struct Candidate {
+    value: String,
+    cookies: Vec<Cookie>,
+}
+
+/// The sessions worth checking, on stockbit.com and its subdomains only: the
+/// HttpOnly refresh cookie (with the access cookie beside it, when there is
+/// one), then `credentialStorage` when it still holds a refresh token (a
+/// signed-out page, or the cookie-only sign-in, leaves it without one).
+fn candidates(cookies: Vec<Cookie>) -> Vec<Candidate> {
+    let ours: Vec<Cookie> = cookies
         .into_iter()
-        .filter(|c| c.name == COOKIE && stockbit_domain(&c.domain))
+        .filter(|c| stockbit_domain(&c.domain))
+        .collect();
+    let pairs = ours.iter().filter(|c| c.name == REFRESH_COOKIE).map(|r| {
+        let access = ours
+            .iter()
+            .find(|a| a.name == ACCESS_COOKIE && a.domain == r.domain && a.path == r.path);
+        let mut value = format!("{REFRESH_COOKIE}={}", r.value);
+        let mut taken = vec![r.clone()];
+        if let Some(a) = access {
+            value = format!("{ACCESS_COOKIE}={}; {value}", a.value);
+            taken.insert(0, a.clone());
+        }
+        Candidate {
+            value,
+            cookies: taken,
+        }
+    });
+    let legacy = ours.iter().filter(|c| c.name == COOKIE).map(|c| Candidate {
+        value: c.value.clone(),
+        cookies: vec![c.clone()],
+    });
+    pairs
+        .chain(legacy)
         .filter(|c| {
             session_from_credential_blob(&c.value).is_some_and(|s| !s.refresh.trim().is_empty())
         })
         .collect()
 }
 
-/// Polls `dt` for a session cookie until `accept` takes one, the browser is
+/// Polls `dt` for session cookies until `accept` takes one, the browser is
 /// closed, or the time runs out. `say` prints progress for the user.
 pub async fn wait_for_session<D, F, Fut>(
     dt: &D,
@@ -162,9 +201,9 @@ where
             }
             match accept(c.value.clone()).await {
                 Ok(accepted) => {
-                    if let Err(e) = dt.remove_cookie(&c).await {
+                    if let Err(e) = dt.remove_cookies(&c.cookies).await {
                         say(&format!(
-                            "warning: could not delete the session cookie from idx's browser profile ({e}); deleting the profile folder removes it"
+                            "warning: could not delete the session cookies from idx's browser profile ({e}); deleting the profile folder removes them"
                         ));
                     }
                     dt.close().await;
@@ -394,7 +433,7 @@ impl DevTools for Chrome {
         Ok(page_ids(&r).len())
     }
 
-    async fn remove_cookie(&self, c: &Cookie) -> Result<()> {
+    async fn remove_cookies(&self, cookies: &[Cookie]) -> Result<()> {
         let cdp = &self.0;
         let blank = cdp
             .send(
@@ -434,21 +473,24 @@ impl DevTools for Chrome {
             .get("sessionId")
             .and_then(Value::as_str)
             .map(String::from);
-        cdp.send(
-            "Network.deleteCookies",
-            json!({"name": c.name, "domain": c.domain, "path": c.path}),
-            session.as_deref(),
-            CDP_TIMEOUT,
-        )
-        .await?;
+        for c in cookies {
+            cdp.send(
+                "Network.deleteCookies",
+                json!({"name": c.name, "domain": c.domain, "path": c.path}),
+                session.as_deref(),
+                CDP_TIMEOUT,
+            )
+            .await?;
+        }
         let left = self.cookies().await?;
-        if left
-            .iter()
-            .any(|x| x.name == c.name && x.domain == c.domain && x.path == c.path)
-        {
+        if left.iter().any(|x| {
+            cookies
+                .iter()
+                .any(|c| x.name == c.name && x.domain == c.domain && x.path == c.path)
+        }) {
             return Err(IdxError::provider(
                 super::NAME,
-                "the cookie was still there after deleting it",
+                "a session cookie was still there after deleting it",
             ));
         }
         Ok(())
@@ -632,11 +674,11 @@ mod tests {
             let n = *self.polls.lock().unwrap();
             Self::at(&self.pages, n).ok_or_else(|| IdxError::Other("gone".into()))
         }
-        async fn remove_cookie(&self, c: &Cookie) -> Result<()> {
+        async fn remove_cookies(&self, cookies: &[Cookie]) -> Result<()> {
             if self.remove_fails {
                 return Err(IdxError::Other("no".into()));
             }
-            self.removed.lock().unwrap().push(c.clone());
+            self.removed.lock().unwrap().extend_from_slice(cookies);
             Ok(())
         }
         async fn close(&self) {
@@ -815,7 +857,7 @@ mod tests {
         wait_for_session(&fake, times(), |_v: String| async { Ok(accepted()) }, &say)
             .await
             .unwrap();
-        assert!(said.lock().unwrap()[0].contains("could not delete the session cookie"));
+        assert!(said.lock().unwrap()[0].contains("could not delete the session cookies"));
         assert!(*fake.closed.lock().unwrap());
     }
 
@@ -838,7 +880,78 @@ mod tests {
             ..session_cookie(COOKIE_VALUE, "stockbit.com")
         };
         let good = session_cookie(COOKIE_VALUE, ".stockbit.com");
-        assert_eq!(candidates(vec![foreign, other_name, good.clone()]), [good]);
+        let found = candidates(vec![foreign, other_name, good.clone()]);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].cookies, [good]);
+    }
+
+    fn named(name: &str, value: &str, domain: &str) -> Cookie {
+        Cookie {
+            name: name.into(),
+            value: value.into(),
+            domain: domain.into(),
+            path: "/".into(),
+        }
+    }
+
+    const ACCESS: &str = "eyJ0.eyJhIjoxfQ.a";
+    const REFRESH: &str = "eyJ0.eyJyIjoxfQ.r";
+    /// `credentialStorage` once the cookie-only sign-in runs: the user only.
+    const USER_ONLY: &str = "{%22state%22:{%22user%22:{%22id%22:1}}%2C%22version%22:0}";
+
+    #[test]
+    fn the_httponly_pair_is_a_session_and_credential_storage_without_tokens_is_not() {
+        let access = named(ACCESS_COOKIE, ACCESS, ".api.stockbit.com");
+        let refresh = named(REFRESH_COOKIE, REFRESH, ".api.stockbit.com");
+        let found = candidates(vec![
+            session_cookie(USER_ONLY, "stockbit.com"),
+            named("sb_is_social_logged_in", "y", ".stockbit.com"),
+            refresh.clone(),
+            access.clone(),
+            // The same names on someone else's domain are not Stockbit's.
+            named(
+                REFRESH_COOKIE,
+                "eyJ0.eyJ4IjoxfQ.x",
+                ".api.stockbit.com.evil.test",
+            ),
+        ]);
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert_eq!(found[0].cookies, [access, refresh.clone()]);
+        let s = session_from_credential_blob(&found[0].value).unwrap();
+        assert_eq!((s.access.as_str(), s.refresh.as_str()), (ACCESS, REFRESH));
+        // The refresh cookie alone is enough: the accept step refreshes it.
+        let found = candidates(vec![refresh.clone()]);
+        assert_eq!(found[0].cookies, [refresh]);
+        assert!(candidates(vec![named(ACCESS_COOKIE, ACCESS, ".api.stockbit.com")]).is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_cookie_only_sign_in_is_taken_and_both_cookies_deleted() {
+        let access = named(ACCESS_COOKIE, ACCESS, ".api.stockbit.com");
+        let refresh = named(REFRESH_COOKIE, REFRESH, ".api.stockbit.com");
+        let user = session_cookie(USER_ONLY, "stockbit.com");
+        let fake = Fake::new(vec![
+            vec![user.clone()],
+            vec![user.clone(), access.clone(), refresh.clone()],
+        ]);
+        let tried = StdMutex::new(Vec::<String>::new());
+        wait_for_session(
+            &fake,
+            times(),
+            |v: String| {
+                tried.lock().unwrap().push(v);
+                async { Ok(accepted()) }
+            },
+            &|_: &str| {},
+        )
+        .await
+        .unwrap();
+        let tried = tried.lock().unwrap();
+        assert_eq!(tried.len(), 1);
+        let s = session_from_credential_blob(&tried[0]).unwrap();
+        assert_eq!((s.access.as_str(), s.refresh.as_str()), (ACCESS, REFRESH));
+        assert_eq!(*fake.removed.lock().unwrap(), [access, refresh]);
+        assert!(*fake.closed.lock().unwrap());
     }
 
     #[test]
